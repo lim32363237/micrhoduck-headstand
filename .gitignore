@@ -1,0 +1,58 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+wheels/
+*.egg-info/
+.python-version
+
+# Virtual environments
+.venv/
+venv/
+
+# Local secrets and machine-specific settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+.claude/settings.local.json
+
+# Training, evaluation, and export outputs
+wandb/
+logs/
+logdir/
+agents/
+artifacts/
+data/
+videos/
+media/generated/
+beyondmimic_motions/
+claude_experiments/
+backup_onnx/
+*.onnx
+*.pt
+*.npz
+*.mp4
+
+# Temporary and crash files
+*.pch
+nohup.out
+core
+core.*
+*.bak
+*.orig
+*.rej
+*.swp
+*~
+.DS_Store
+
+# Local model experiments
+src/mjlab_microduck/robot/microduck.bak/
+src/mjlab_microduck/robot/microduck_test/
