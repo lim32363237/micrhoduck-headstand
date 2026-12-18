@@ -76,6 +76,7 @@ def evaluate(checkpoint: Path, num_envs: int, seed: int) -> None:
             with torch.inference_mode():
                 actions = policy(obs)
             obs, reward, dones, _ = env.step(actions)
+            base.scene.update(dt=0.0)  # Refresh final-frame contact sensor caches.
 
             top = mdp._sensor_any_contact(base, "headstand_top_contact")
             other = mdp._sensor_any_contact(base, "headstand_other_contact")

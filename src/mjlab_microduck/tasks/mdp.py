@@ -76,7 +76,10 @@ print("[mdp] Patches 1-2 active: NaN-safe reward/advantage")
 # exported metadata so policies stay consistent with the 14-dim action space.
 # ---------------------------------------------------------------------------
 from mjlab.rl import exporter_utils as _exporter_utils  # noqa: E402
-from mjlab.envs.mdp.actions import JointPositionAction as _JointAction  # noqa: E402
+from mjlab.envs.mdp.actions import (  # noqa: E402
+    JointPositionAction as _JointAction,
+    JointPositionActionCfg as _JointActionCfg,
+)
 
 def _get_base_metadata_no_passive(env, run_path):
     robot = env.scene["robot"]
@@ -7804,6 +7807,14 @@ def _stand_to_headstand_state(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, ...
         env._sth_spawn_standing = torch.zeros(
             env.num_envs, dtype=torch.bool, device=env.device
         )
+        env._sth_quality_max = zero.clone()
+        env._sth_quality_paid = zero.clone()
+        env._sth_quality_active = torch.zeros(
+            env.num_envs, dtype=torch.bool, device=env.device
+        )
+        env._sth_quality_baseline_on_contact = torch.ones(
+            env.num_envs, dtype=torch.bool, device=env.device
+        )
         env._sth_last_update_step = -1
     return env._sth_accum, env._sth_max, env._sth_paid
 
@@ -7823,6 +7834,67 @@ def _piecewise_linear(
     lo, hi = k[idx], k[idx + 1]
     t = (x.clamp(k[0], k[-1]) - lo) / (hi - lo).clamp_min(1e-6)
     return v[idx] + t * (v[idx + 1] - v[idx])
+
+
+class ReplayJointPositionAction(_JointAction):
+    """Joint action whose reset history can be seeded by a replay event.
+
+    ``ManagerBasedRlEnv._reset_idx`` applies reset events before resetting the
+    action manager.  A replay event therefore cannot write the action buffers
+    directly: the manager would zero them immediately afterwards.  The event
+    stores one pending raw action here; ``reset`` consumes it after the manager
+    reset.  Normal episodes have no pending value and behave exactly like the
+    upstream action term.
+    """
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        self._pending_reset_action = torch.zeros_like(self._raw_actions)
+        self._pending_reset_mask = torch.zeros(
+            self.num_envs, dtype=torch.bool, device=self.device
+        )
+
+    def stage_reset_action(
+        self, env_ids: torch.Tensor, raw_action: torch.Tensor
+    ) -> None:
+        self._pending_reset_action[env_ids] = raw_action
+        self._pending_reset_mask[env_ids] = True
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        super().reset(env_ids)
+        all_ids = torch.arange(self.num_envs, device=self.device)
+        ids = all_ids if env_ids is None else all_ids[env_ids]
+        staged = ids[self._pending_reset_mask[ids]]
+        if len(staged) > 0:
+            action = self._pending_reset_action[staged]
+            self._raw_actions[staged] = action
+            scale = self._scale[staged] if isinstance(self._scale, torch.Tensor) else self._scale
+            offset = self._offset[staged] if isinstance(self._offset, torch.Tensor) else self._offset
+            self._processed_actions[staged] = action * scale + offset
+            # Base env reset calls scene.write_data_to_sim() before the first
+            # policy step. Seed the entity target now so that call appends the
+            # replayed command—not a reset-time zero—into BAM's delay queue.
+            encoder_bias = self._entity.data.encoder_bias[staged][:, self._target_ids]
+            self._entity.data.joint_pos_target[
+                staged.unsqueeze(1), self._target_ids.unsqueeze(0)
+            ] = self._processed_actions[staged] - encoder_bias
+            # The 61D observation reads ActionManager.action (not the term's
+            # raw_action), and action-rate rewards read its history buffers.
+            # Seed all three to the same physical command: correct first obs,
+            # with no artificial reset-time action jump.
+            manager = self._env.action_manager
+            manager._action[staged] = action
+            manager._prev_action[staged] = action
+            manager._prev_prev_action[staged] = action
+            self._pending_reset_mask[staged] = False
+
+
+@_dataclass(kw_only=True)
+class ReplayJointPositionActionCfg(_JointActionCfg):
+    """Build :class:`ReplayJointPositionAction` for dynamic reset replay."""
+
+    def build(self, env: ManagerBasedRlEnv) -> ReplayJointPositionAction:
+        return ReplayJointPositionAction(self, env)
 
 
 def reset_stand_to_headstand_state(
@@ -7957,6 +8029,239 @@ def reset_stand_to_headstand_state(
     paid[env_ids] = spawn_angle
     env._sth_spawn_progress[env_ids] = progress
     env._sth_spawn_standing[env_ids] = is_standing
+    env._sth_quality_max[env_ids] = 0.0
+    env._sth_quality_paid[env_ids] = 0.0
+    env._sth_quality_active[env_ids] = False
+    # Synthetic reverse starts begin with progress/pose they did not earn in the
+    # episode, so first contact establishes their quality baseline. Standing
+    # starts did earn the transition and may collect their first-contact quality
+    # once; the max frontier still prevents repeated contact farming.
+    env._sth_quality_baseline_on_contact[env_ids] = ~is_standing
+
+
+def _load_headplant_replay_dataset(
+    env: ManagerBasedRlEnv,
+    dataset_path: str,
+    action_dim: int,
+    delay_history_len: int,
+) -> dict[str, torch.Tensor]:
+    """Load and validate one head-plant replay dataset once per environment."""
+    cache = env.__dict__.setdefault("_sth_replay_dataset_cache", {})
+    if dataset_path in cache:
+        return cache[dataset_path]
+
+    path = os.path.abspath(os.path.expanduser(dataset_path))
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"Head-plant replay dataset not found: {path}. Generate it with "
+            "scripts/collect_headplant_states.py or set the cfg dataset_path."
+        )
+    with np.load(path, allow_pickle=False) as source:
+        required = {
+            "qpos",
+            "qvel",
+            "last_action",
+            "action_history",
+            "actuator_lag",
+            "frontier_fraction",
+            "inverted",
+            "head_down",
+            "speed",
+            "supported",
+            "other_contact",
+            "offset_steps",
+        }
+        missing = required.difference(source.files)
+        if missing:
+            raise ValueError(f"Replay dataset {path} is missing {sorted(missing)}")
+        arrays = {name: source[name] for name in required}
+
+    rows = len(arrays["qpos"])
+    if rows == 0 or any(len(value) != rows for value in arrays.values()):
+        raise ValueError(f"Replay dataset {path} has inconsistent or empty rows")
+    if arrays["qpos"].shape[1] != env.sim.data.qpos.shape[1]:
+        raise ValueError(
+            f"Replay qpos width {arrays['qpos'].shape[1]} != env nq "
+            f"{env.sim.data.qpos.shape[1]}"
+        )
+    if arrays["qvel"].shape[1] != env.sim.data.qvel.shape[1]:
+        raise ValueError(
+            f"Replay qvel width {arrays['qvel'].shape[1]} != env nv "
+            f"{env.sim.data.qvel.shape[1]}"
+        )
+    if arrays["last_action"].shape[1] != action_dim:
+        raise ValueError("Replay last_action width does not match the action space")
+    if arrays["action_history"].shape[1:] != (
+        delay_history_len,
+        action_dim,
+    ):
+        raise ValueError(
+            "Replay action_history shape does not match the BAM delay buffer"
+        )
+
+    tensors = {
+        name: torch.as_tensor(value, device=env.device)
+        for name, value in arrays.items()
+    }
+    finite_names = (
+        "qpos",
+        "qvel",
+        "last_action",
+        "action_history",
+        "frontier_fraction",
+        "inverted",
+        "head_down",
+        "speed",
+    )
+    if any(not torch.isfinite(tensors[name]).all() for name in finite_names):
+        raise ValueError(f"Replay dataset {path} contains non-finite values")
+    cache[dataset_path] = tensors
+    return tensors
+
+
+def reset_stand_to_headstand_replay(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    dataset_path: str,
+    replay_prob: float = 0.7,
+    offset_range: tuple[int, int] = (0, 0),
+    min_inverted: float = 0.55,
+    max_speed: float = 6.0,
+    min_frontier: float = 150.0 / 180.0,
+    require_supported: bool = True,
+    require_no_other_contact: bool = True,
+    velocity_scale: float = 0.25,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> None:
+    """Overwrite a reset subset with correlated states from real entry rollouts.
+
+    The base stand-to-headstand reset runs first and supplies the retained target
+    bucket. This event then samples complete qpos/qvel/action-history rows for a
+    fraction of environments. No state dimensions are mixed across rows.
+
+    ``velocity_scale`` is the one deliberate reverse-curriculum transform: early
+    recovery training can slow a real head plant while preserving its complete
+    pose and velocity direction, then ramp to 1.0. It scales every generalized
+    velocity together rather than synthesizing independent angular components.
+    """
+    if env_ids is None or len(env_ids) == 0:
+        return
+    if not 0.0 <= replay_prob <= 1.0:
+        raise ValueError("replay_prob must be in [0, 1]")
+    if velocity_scale < 0.0:
+        raise ValueError("velocity_scale must be non-negative")
+
+    env_ids = env_ids.to(env.device, dtype=torch.long)
+    if not hasattr(env, "_sth_spawn_replay"):
+        env._sth_spawn_replay = torch.zeros(
+            env.num_envs, dtype=torch.bool, device=env.device
+        )
+    # Clear every resetting row before sampling so an environment that moves
+    # from replay to target cannot retain the previous episode's bucket label.
+    env._sth_spawn_replay[env_ids] = False
+    if replay_prob <= 0.0:
+        return
+    replay_ids = env_ids[
+        torch.rand(len(env_ids), device=env.device) < replay_prob
+    ]
+    if len(replay_ids) == 0:
+        return
+
+    asset: Entity = env.scene[asset_cfg.name]
+    if len(asset.actuators) != 1 or asset.actuators[0]._delay_buffer is None:
+        raise RuntimeError("Head-plant replay requires one delayed actuator")
+    actuator = asset.actuators[0]
+    delay = actuator._delay_buffer
+    action_term = env.action_manager.get_term("joint_pos")
+    if not isinstance(action_term, ReplayJointPositionAction):
+        raise TypeError(
+            "Head-plant replay requires ReplayJointPositionActionCfg"
+        )
+
+    data = _load_headplant_replay_dataset(
+        env,
+        dataset_path,
+        action_term.action_dim,
+        delay._buffer.max_length,
+    )
+    candidates = (
+        (data["offset_steps"] >= offset_range[0])
+        & (data["offset_steps"] <= offset_range[1])
+        & (data["inverted"] >= min_inverted)
+        & (data["speed"] <= max_speed)
+        & (data["frontier_fraction"] >= min_frontier)
+    )
+    if require_supported:
+        candidates &= data["supported"].bool()
+    if require_no_other_contact:
+        candidates &= ~data["other_contact"].bool()
+    candidate_ids = candidates.nonzero(as_tuple=False).flatten()
+    if len(candidate_ids) == 0:
+        raise ValueError(
+            "No head-plant replay rows match the configured curriculum tier"
+        )
+    rows = candidate_ids[
+        torch.randint(len(candidate_ids), (len(replay_ids),), device=env.device)
+    ]
+
+    qpos = data["qpos"][rows].to(env.sim.data.qpos.dtype).clone()
+    qvel = data["qvel"][rows].to(env.sim.data.qvel.dtype) * velocity_scale
+    qpos[:, :3] += env.scene.env_origins[replay_ids]
+    env.sim.data.qpos[replay_ids] = qpos
+    env.sim.data.qvel[replay_ids] = qvel
+
+    raw_history = data["action_history"][rows].to(torch.float32)
+    default = asset.data.default_joint_pos[replay_ids][:, actuator.target_ids]
+    bias = asset.data.encoder_bias[replay_ids][:, actuator.target_ids]
+    absolute_history = (
+        raw_history + default.unsqueeze(1) - bias.unsqueeze(1)
+    )
+    # _reset_idx calls scene.write_data_to_sim() once after all manager resets.
+    # That call appends the staged last action to BAM's circular buffer without
+    # advancing physics. Pre-shift by one so the automatic append reconstructs
+    # the captured chronological queue exactly instead of dropping its oldest
+    # frame and duplicating the newest one.
+    pre_append_history = torch.cat(
+        (absolute_history[:, :1], absolute_history[:, :-1]), dim=1
+    )
+    circular = delay._buffer
+    if not circular.is_initialized:
+        circular._pointer = circular.max_length - 1
+        circular._buffer = torch.zeros(
+            circular.max_length,
+            env.num_envs,
+            action_term.action_dim,
+            dtype=absolute_history.dtype,
+            device=env.device,
+        )
+    start = (circular._pointer + 1) % circular.max_length
+    chronological_ids = (
+        torch.arange(circular.max_length, device=env.device) + start
+    ) % circular.max_length
+    circular._buffer[chronological_ids[:, None], replay_ids[None, :]] = (
+        pre_append_history.transpose(0, 1)
+    )
+    circular._num_pushes[replay_ids] = circular.max_length - 1
+    # The production delay samples a fresh 3–6-step lag on every physics
+    # substep (update_period=0). The automatic reset append therefore chooses a
+    # new valid lag; the captured lag remains dataset provenance rather than a
+    # hidden cross-episode randomization leak.
+
+    last_action = data["last_action"][rows].to(torch.float32)
+    action_term.stage_reset_action(replay_ids, last_action)
+
+    accum, frontier, paid = _stand_to_headstand_state(env)
+    spawn_angle = data["frontier_fraction"][rows].to(torch.float32) * _STH_TARGET_ANGLE
+    accum[replay_ids] = spawn_angle
+    frontier[replay_ids] = spawn_angle
+    paid[replay_ids] = spawn_angle
+    env._sth_spawn_progress[replay_ids] = data["frontier_fraction"][rows]
+    env._sth_spawn_standing[replay_ids] = False
+    env._sth_quality_max[replay_ids] = 0.0
+    env._sth_quality_paid[replay_ids] = 0.0
+    env._sth_quality_active[replay_ids] = False
+    env._sth_quality_baseline_on_contact[replay_ids] = True
+    env._sth_spawn_replay[replay_ids] = True
 
 
 def _update_stand_to_headstand_frontier(
@@ -8041,30 +8346,149 @@ def stand_to_headstand_forward_rate(
     )
 
 
-def stand_to_headstand_last_mile(
+def stand_to_headstand_quality_frontier(
     env: ManagerBasedRlEnv,
-    speed_std: float = 2.5,
+    activation_angle_deg: float = 150.0,
+    inversion_target: float = math.cos(math.radians(35.0)),
+    head_down_target: float = math.cos(math.radians(30.0)),
+    max_paid_rate: float = 2.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Broad final-angle/alignment score plus a visible settling gradient.
+    """Pay only new best endpoint alignment after supported transition progress.
 
-    The monotonic supported-frontier gate prevents standing from farming this.
-    Alignment is additive with (rather than multiplied by) the speed Gaussian:
-    at the measured 137° / 1.6 rad/s basin, a product let the speed factor mute
-    the orientation gradient.  This form keeps both gradients visible until the
-    strict fixed-total hold frontier takes over.
+    The measured standing-start policy reaches exclusive top support around
+    inversion=0.75 but stalls below the strict 0.819 gate.  A per-step alignment
+    annuity did not move that basin and can be farmed by camping.  This potential
+    instead pays positive increments of a max-so-far quality frontier.  The first
+    qualifying contact merely arms the frontier at its current value, preventing
+    a contact jackpot; only subsequent improvement pays.  Reverse-curriculum
+    goal spawns therefore cannot collect credit for quality present at reset.
     """
     asset: Entity = env.scene[asset_cfg.name]
     _update_stand_to_headstand_frontier(env, asset)
-    _, inverted, head_down, speed = _headstand_state(env, asset_cfg)
-    gate = ((env._sth_max - math.radians(150.0)) / math.radians(20.0)).clamp(
-        0.0, 1.0
+    supported, inverted, head_down, _ = _headstand_state(env, asset_cfg)
+    progressed = env._sth_max >= math.radians(activation_angle_deg)
+    qualifying = supported & progressed
+
+    # Target-normalized min composite: one deficient endpoint factor cannot be
+    # compensated by over-performing the other (the additive predecessor found
+    # exactly that compromise: aligned head axis at insufficient inversion).
+    inv = (inverted / max(inversion_target, 1e-6)).clamp(0.0, 1.0)
+    head = (head_down / max(head_down_target, 1e-6)).clamp(0.0, 1.0)
+    quality = torch.minimum(inv, head).nan_to_num()
+
+    first = qualifying & ~env._sth_quality_active
+    env._sth_quality_max = torch.where(
+        first,
+        quality,
+        torch.maximum(
+            env._sth_quality_max,
+            torch.where(qualifying, quality, env._sth_quality_max),
+        ),
     )
-    gate = gate * gate * (3.0 - 2.0 * gate)
-    inversion_score = ((inverted + 1.0) * 0.5).clamp(0.0, 1.0)
-    head_score = ((head_down + 1.0) * 0.5).clamp(0.0, 1.0)
-    settled = torch.exp(-0.5 * (speed / speed_std).square())
-    return (gate * (0.4 * inversion_score + 0.3 * head_score + 0.3 * settled)).nan_to_num()
+    baseline_first = first & env._sth_quality_baseline_on_contact
+    env._sth_quality_paid = torch.where(
+        baseline_first, quality, env._sth_quality_paid
+    )
+    env._sth_quality_active |= qualifying
+
+    new_paid = env._sth_quality_max.clamp(max=1.0)
+    delta = (new_paid - env._sth_quality_paid.clamp(max=1.0)).clamp_min(0.0)
+    delta = delta.clamp(max=max_paid_rate * env.step_dt)
+    env._sth_quality_paid = torch.maximum(env._sth_quality_paid, new_paid)
+    return delta / env.step_dt
+
+
+class StandToHeadstandBrakingFrontier:
+    """Pay only new best braking while exclusive head support is retained.
+
+    The first qualifying frame establishes the incoming-speed baseline. Later
+    reductions toward ``speed_target`` increase a [0, 1] frontier, so the total
+    payout is fixed and losing head support never avoids a negative tax or earns
+    a reset jackpot. A target reset already below the target has no payout.
+    """
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        del cfg
+        zero = torch.zeros(env.num_envs, device=env.device)
+        self.baseline = zero.clone()
+        self.best = torch.full_like(zero, float("inf"))
+        self.paid = zero.clone()
+        self.active = torch.zeros(
+            env.num_envs, dtype=torch.bool, device=env.device
+        )
+
+    def __call__(
+        self,
+        env: ManagerBasedRlEnv,
+        activation_angle_deg: float = 150.0,
+        inversion_min: float = 0.30,
+        speed_target: float = 0.8,
+        max_paid_rate: float = 2.0,
+        asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    ) -> torch.Tensor:
+        asset: Entity = env.scene[asset_cfg.name]
+        _update_stand_to_headstand_frontier(env, asset)
+        supported, inverted, _, speed = _headstand_state(env, asset_cfg)
+        qualifying = (
+            supported
+            & (env._sth_max >= math.radians(activation_angle_deg))
+            & (inverted >= inversion_min)
+        )
+        first = qualifying & ~self.active
+        self.baseline.copy_(torch.where(first, speed, self.baseline))
+        self.best.copy_(
+            torch.where(
+                first,
+                speed,
+                torch.where(qualifying, torch.minimum(self.best, speed), self.best),
+            )
+        )
+        self.active |= qualifying
+
+        span = (self.baseline - speed_target).clamp_min(1e-6)
+        frontier = ((self.baseline - self.best) / span).clamp(0.0, 1.0)
+        frontier = torch.where(
+            self.baseline > speed_target, frontier, torch.zeros_like(frontier)
+        )
+        delta = (frontier - self.paid).clamp_min(0.0)
+        delta = delta.clamp(max=max_paid_rate * env.step_dt)
+        self.paid.copy_(torch.maximum(self.paid, frontier))
+        return delta / env.step_dt
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self.baseline[ids] = 0.0
+        self.best[ids] = float("inf")
+        self.paid[ids] = 0.0
+        self.active[ids] = False
+
+
+def stand_to_headstand_settling_penalty(
+    env: ManagerBasedRlEnv,
+    activation_angle_deg: float = 150.0,
+    inversion_min: float = 0.30,
+    speed_free: float = 0.8,
+    max_excess: float = 4.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """SELF-NEGATING excess angular speed at the exclusive-head last mile.
+
+    Returns ``-max(0, speed-speed_free)^2`` only after supported transition
+    completion, on exclusive top support, and near inversion.  Use a POSITIVE
+    reward weight.  Earlier motion remains untaxed, so discovery and the
+    physically necessary 3.5–5.5 rad/s transit are unaffected.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_stand_to_headstand_frontier(env, asset)
+    supported, inverted, _, speed = _headstand_state(env, asset_cfg)
+    active = (
+        supported
+        & (env._sth_max >= math.radians(activation_angle_deg))
+        & (inverted >= inversion_min)
+    )
+    excess = (speed - speed_free).clamp(0.0, max_excess)
+    return torch.where(active, -excess.square(), 0.0).nan_to_num()
 
 
 def stand_to_headstand_frontier_metric(
@@ -8085,6 +8509,13 @@ def stand_to_headstand_spawn_progress(env: ManagerBasedRlEnv) -> torch.Tensor:
 def stand_to_headstand_spawn_standing(env: ManagerBasedRlEnv) -> torch.Tensor:
     _stand_to_headstand_state(env)
     return env._sth_spawn_standing.float()
+
+
+def stand_to_headstand_spawn_replay(env: ManagerBasedRlEnv) -> torch.Tensor:
+    _stand_to_headstand_state(env)
+    if not hasattr(env, "_sth_spawn_replay"):
+        return torch.zeros(env.num_envs, device=env.device)
+    return env._sth_spawn_replay.float()
 
 
 def strict_headstand_mask(

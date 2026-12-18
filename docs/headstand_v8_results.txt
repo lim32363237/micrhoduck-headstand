@@ -1,0 +1,9 @@
+# Original confirmation, seed 96731
+logs/clone/combined7.pt top=3072 aligned=2944 strict=2878 half=2614 two=2476 flat_two=2441 final_two=2441 best_steps 262 peak_p90_N 31.76 peak_tail_N 34.26 peak_N 42.1
+logs/clone/tilt8/model_7.pt top=3072 aligned=2959 strict=2861 half=2636 two=2563 flat_two=2547 final_two=2547 best_steps 262 peak_p90_N 31.46 peak_tail_N 34.01 peak_N 42.3
+# Clean checkout, same seed
+logs/clone/combined7.pt top=3072 aligned=2952 strict=2871 half=2572 two=2445 flat_two=2416 final_two=2416 best_steps 262 peak_p90_N 32.01 peak_tail_N 34.41 peak_N 40.3
+logs/clone/tilt8/model_7.pt top=3072 aligned=2963 strict=2877 half=2639 two=2562 flat_two=2543 final_two=2543 best_steps 263 peak_p90_N 31.48 peak_tail_N 33.85 peak_N 41.7
+# Reproduction script, seed 96731
+logs/clone/combined7.pt top=3072 aligned=2944 strict=2892 half=2581 two=2434 flat_two=2402 final_two=2402 best_steps 262 peak_p90_N 31.8 peak_tail_N 34.32 peak_N 40.9
+logs/clone/tilt8/model_7.pt top=3072 aligned=2961 strict=2868 half=2645 two=2560 flat_two=2536 final_two=2534 best_steps 263 peak_p90_N 31.33 peak_tail_N 33.92 peak_N 41.0

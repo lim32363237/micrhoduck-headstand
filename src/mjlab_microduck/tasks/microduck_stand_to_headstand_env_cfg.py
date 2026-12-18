@@ -69,9 +69,11 @@ SPAWN_STAGES = (
     # iteration, standing, transition, target, transition minimum progress
     (0, 0.00, 0.55, 0.45, 0.75),
     (400, 0.00, 0.65, 0.35, 0.55),
-    (800, 0.05, 0.70, 0.25, 0.35),
-    (1200, 0.10, 0.70, 0.20, 0.15),
-    (1600, 0.20, 0.65, 0.15, 0.05),
+    (800, 0.05, 0.70, 0.25, 0.55),
+    (1200, 0.10, 0.70, 0.20, 0.45),
+    # Hold this mix through the last-mile study: enough standing starts to
+    # exercise full entry, with 30% goal resets protecting endpoint balance.
+    (1600, 0.20, 0.60, 0.20, 0.35),
     (2200, 0.40, 0.50, 0.10, 0.05),
     (3000, 0.70, 0.25, 0.05, 0.05),
     (3800, 0.80, 0.15, 0.05, 0.05),
@@ -123,7 +125,7 @@ def make_microduck_stand_to_headstand_env_cfg(
             "transition_prob": 0.0 if play else SPAWN_STAGES[0][2],
             "target_prob": 0.0 if play else SPAWN_STAGES[0][3],
             "transition_progress_min": 0.75 if play else SPAWN_STAGES[0][4],
-            "transition_progress_max": 0.95,
+            "transition_progress_max": 0.85,
             "target_progress_min": 0.95,
             "target_progress_max": 1.0,
             "standing_z": 0.1182,
@@ -150,11 +152,27 @@ def make_microduck_stand_to_headstand_env_cfg(
             weight=1.0,
             params={"rate_norm": 2.0},
         ),
-        "last_mile": RewardTermCfg(
-            func=mdp.stand_to_headstand_last_mile,
-            weight=2.0,
+        "quality_frontier": RewardTermCfg(
+            func=mdp.stand_to_headstand_quality_frontier,
+            weight=6.0,
             params={
-                "speed_std": 2.5,
+                "activation_angle_deg": 150.0,
+                "inversion_target": math.cos(math.radians(35.0)),
+                "head_down_target": math.cos(math.radians(30.0)),
+                "max_paid_rate": 2.0,
+                "asset_cfg": SceneEntityCfg("robot", body_names=("jaw_soft",)),
+            },
+        ),
+        # SELF-NEGATING: positive weight produces a penalty. It is gated to the
+        # exclusive-head last mile, leaving the fast transit untaxed.
+        "settling_penalty": RewardTermCfg(
+            func=mdp.stand_to_headstand_settling_penalty,
+            weight=0.2,
+            params={
+                "activation_angle_deg": 150.0,
+                "inversion_min": 0.30,
+                "speed_free": 0.8,
+                "max_excess": 4.0,
                 "asset_cfg": SceneEntityCfg("robot", body_names=("jaw_soft",)),
             },
         ),

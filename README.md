@@ -1,3 +1,43 @@
+# Microduck 站立到倒立 · v8
+
+[部署模型](policy.onnx) · [运行时清单](manifest.json) · [训练权重](logs/clone/tilt8/model_7.pt) · [完整训练路线](headstand.md) · [实测记录](docs/headstand_v8_results.txt)
+
+从双脚站立开始，6 秒仿真中全程侧倾不超过 30°，最后 2 秒连续满足[严格倒立条件](headstand.md#1-先定义成功)。独立确认通过 2,547/3,072，干净副本复测通过 2,543/3,072，同批 v7 通过 2,416/3,072。复现脚本再次测得 v8 为 2,534/3,072，v7 为 2,402/3,072。各模型在不同环境槽位运行，属于非配对比较。这些数字来自 checkpoint 仿真，尚未在实机验证。
+
+## 复现 v8
+
+使用 Linux、uv 和 Python 3.12。仿真与训练需要 NVIDIA CUDA，复测使用 RTX 4090。只加载可信来源的 checkpoint。
+
+```bash
+git clone https://github.com/lim32363237/micrhoduck-headstand.git
+cd micrhoduck-headstand
+uv sync --locked --python 3.12
+sha256sum -c SHA256SUMS
+uv run --no-sync python scripts/verify_headstand.py
+uv run --no-sync --with pytest python -m pytest -q tests/test_headstand_clone.py tests/test_stand_to_headstand_cfg.py tests/test_headstand_recovery_cfg.py
+bash scripts/reproduce_headstand.sh eval
+```
+
+CPU 校验检查清单、模型形状、推理和 180 个示范起点上的动作一致性。最后一条命令用种子 96731 对比 v7、v8，按官方导出流程重新生成 ONNX。查看输出的 `final_two`，分母为 3072。每次运行写入独立的 `logs/replay-v8.*` 目录。
+
+| 替换 eval 的参数 | 执行范围，均含末尾复测与导出 |
+| --- | --- |
+| last | 从随附的 v7 重新搜索侧倾纠偏 |
+| train | 从随附的筛选示范和进入策略开始，行为克隆、v1–v6、合并 v7 两个分支、v8 |
+| demos | 从随附的两份 PPO 权重和固定动作块重新采集、筛选，再执行 train 流程 |
+
+训练种子与候选选择见[复现脚本](scripts/reproduce_headstand.sh)。GPU 接触仿真即使固定种子也有波动，重新搜索可能产生不同权重。早期 PPO 和动作块探索见[实验记录](headstand.md)，脚本从保存的研究成果开始。仓库保留关键输入、模型和对照视频，历史文档中的其余 logs 路径为实验输出。
+
+## 实机接入前
+
+将根目录的 `policy.onnx` 和 `manifest.json` 一起交给兼容 schema 2 的 Microduck 运行时。GitHub 仓库本身不提供机器人端安装服务。先离线核对以下设置。
+
+- 50 Hz，站立起步，61 维输入末尾 13 个命令全部置零。已内嵌归一化，勿重复归一化。
+- 14 维输出按左腿、颈头、右腿排列。目标角为 `HOME + clip(action, -1, 1)` 弧度，无额外滤波。核对 [HOME 和关节定义](src/mjlab_microduck/robot/microduck_constants.py)。
+- **6 秒结束时仍在倒立，没有自动回正。** 先确认超时和中止行为，避免倒立中自动切换站立策略。首次验证需有防坠保护、急停和接管方案。触地峰值为仿真采样值，不能据此判断硬件承载能力。
+
+---
+
 # Microduck RL
 
 <img width="2215" height="884" alt="image" src="https://github.com/user-attachments/assets/5db7cc83-b3ce-4f7c-83f0-0572a63baed7" />

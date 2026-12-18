@@ -1,0 +1,34 @@
+{
+  "schema_version": 2,
+  "model_api": 1,
+  "obs_len": 61,
+  "action_len": 14,
+  "robot": {
+    "model": "microduck",
+    "hw_rev": 1,
+    "servos": "xl330",
+    "control_hz": 50
+  },
+  "name": "headstand",
+  "kind": "episodic",
+  "entry_pose": "standing",
+  "description": "v8 simulation only. Ends inverted. Support before timeout.",
+  "command": {
+    "encoding": "constant",
+    "idle": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "twist": "unused (zeros)",
+    "head": "unused (zeros)",
+    "body": "unused (zeros)"
+  },
+  "duration_s": 6.0,
+  "chain": false,
+  "action_scale": 1.0,
+  "training": {
+    "task_id": "Mjlab-StandToHeadstand-Flat-MicroDuck",
+    "repo": "lim32363237/micrhoduck-headstand"
+  }
+}

@@ -83,6 +83,10 @@ from .microduck_stand_to_headstand_env_cfg import (
     make_microduck_stand_to_headstand_env_cfg,
     MicroduckStandToHeadstandRlCfg,
 )
+from .microduck_headstand_recovery_env_cfg import (
+    make_microduck_headstand_recovery_env_cfg,
+    MicroduckHeadstandRecoveryRlCfg,
+)
 from .backlash import make_backlash_variant
 
 # Standard velocity task
@@ -254,6 +258,15 @@ register_mjlab_task(
     env_cfg=make_microduck_stand_to_headstand_env_cfg(),
     play_env_cfg=make_microduck_stand_to_headstand_env_cfg(play=True),
     rl_cfg=MicroduckStandToHeadstandRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Focused training slice for the measured high-speed head-plant → balance gap.
+register_mjlab_task(
+    task_id="Mjlab-HeadstandRecovery-Flat-MicroDuck",
+    env_cfg=make_microduck_headstand_recovery_env_cfg(),
+    play_env_cfg=make_microduck_headstand_recovery_env_cfg(play=True),
+    rl_cfg=MicroduckHeadstandRecoveryRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
